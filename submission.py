@@ -9,6 +9,8 @@ EXPECTIMAX_ACTION_WEIGHTS = {
     "charge": 4,
 }
 
+TIME_SAFETY_BUFFER = 0.18
+
 TIE_BREAKING_ORDER = [
     "drop off",
     "pick up",
@@ -24,7 +26,7 @@ TIE_BREAKING_ORDER = [
 def utility(env: WarehouseEnv, robot_id: int):
     robot = env.get_robot(robot_id)
     other_robot = env.get_robot((robot_id + 1) % 2)
-    return 20*(robot.credit - other_robot.credit)
+    return 50*(robot.credit - other_robot.credit)
 
 
 def tie_break_index(op: str):
@@ -39,7 +41,7 @@ def ordered_operators(env: WarehouseEnv, robot_id: int):
 def smart_heuristic(env: WarehouseEnv, robot_id: int):
     my_robot = env.get_robot(robot_id)
     enemy_robot = env.get_robot((robot_id+1)%2)
-    diff_credits = (50*my_robot.credit - 20*enemy_robot.credit)
+    diff_credits = 20 * (5*my_robot.credit - 2*enemy_robot.credit)
 
     def dist_to_nearest_c(pos):
         return min(
@@ -50,62 +52,67 @@ def smart_heuristic(env: WarehouseEnv, robot_id: int):
     if my_robot.package:
         package = my_robot.package
         reward = manhattan_distance(package.position, package.destination) * delivery_reward_multiplier
-        my_target_distance = manhattan_distance(my_robot.position, package.destination)
-        my_target_final_position = package.destination
+        distance_to_destination = manhattan_distance(my_robot.position, package.destination)
         distance_to_charger = dist_to_nearest_c(my_robot.position)
+        distance_from_destination_to_charger = dist_to_nearest_c(package.destination)
+        dropoff_ready_bonus = 1200 if my_robot.position == package.destination else 0
 
-        # Best case: deliver the package and still have enough battery to reach a charger.
-        if my_robot.battery >= my_target_distance + dist_to_nearest_c(my_target_final_position):
-            my_delivery_value = 30 * reward - 10 * my_target_distance
-        # If the full delivery is unsafe, recharge first when possible and useful.
+        if my_robot.battery >= distance_to_destination + distance_from_destination_to_charger:
+            my_delivery_value = (
+                1400
+                + 50 * reward
+                - 80 * distance_to_destination
+                + 200 * my_robot.battery
+                + dropoff_ready_bonus
+            )
         elif my_robot.credit > 0 and my_robot.battery >= distance_to_charger:
-            my_delivery_value = -100 * distance_to_charger
-        # If charging is impossible, still prefer delivering when the destination is reachable.
-        elif my_robot.battery >= my_target_distance:
-            my_delivery_value = 30 * reward - 10 * my_target_distance
+            my_delivery_value = 400 - 80 * distance_to_charger + 200 * my_robot.battery
+        elif my_robot.battery >= distance_to_destination:
+            my_delivery_value = (
+                1000
+                + 40 * reward
+                - 80 * distance_to_destination
+                + 200 * my_robot.battery
+                + dropoff_ready_bonus
+            )
         else:
             my_delivery_value = -100000
 
     else:
-        best_package_opportunity = None
+        best_reachable_package_opportunity = None
         nearest_package_distance = None
-        my_target_distance = None
-        my_target_final_position = None
 
         for package in env.packages:
             if not package.on_board:
                 continue
 
             distance_to_package = manhattan_distance(my_robot.position, package.position)
-            package_dist = manhattan_distance(package.position, package.destination)
-            reward = package_dist * delivery_reward_multiplier
-            total_distance = distance_to_package + package_dist
+            distance_package_to_destination = manhattan_distance(package.position, package.destination)
+            reward = distance_package_to_destination * delivery_reward_multiplier
+            total_distance = distance_to_package + distance_package_to_destination
+            full_safe_distance = total_distance + dist_to_nearest_c(package.destination)
             package_opportunity = reward - total_distance
+            if distance_to_package == 0:
+                package_opportunity += 30
 
             if nearest_package_distance is None or distance_to_package < nearest_package_distance:
                 nearest_package_distance = distance_to_package
 
-            if best_package_opportunity is None or package_opportunity > best_package_opportunity:
-                best_package_opportunity = package_opportunity
-                my_target_distance = total_distance
-                my_target_final_position = package.destination
+            if my_robot.battery >= full_safe_distance:
+                if (
+                    best_reachable_package_opportunity is None
+                    or package_opportunity > best_reachable_package_opportunity
+                ):
+                    best_reachable_package_opportunity = package_opportunity
 
         distance_to_charger = dist_to_nearest_c(my_robot.position)
 
-        if best_package_opportunity is None:
-            if my_robot.credit > 0 and my_robot.battery >= distance_to_charger:
-                my_delivery_value = -100 * distance_to_charger
-            else:
-                my_delivery_value = -100000
-        # Take the best promising package only if the full mission is safe.
-        elif my_robot.battery >= my_target_distance + dist_to_nearest_c(my_target_final_position):
-            my_delivery_value = 1000 + 10 * best_package_opportunity
-        # If the full mission is unsafe, charge first when possible and useful.
+        if best_reachable_package_opportunity is not None:
+            my_delivery_value = 500 + 50 * best_reachable_package_opportunity + 200 * my_robot.battery
         elif my_robot.credit > 0 and my_robot.battery >= distance_to_charger:
-            my_delivery_value = -100 * distance_to_charger
-        # If charging is impossible, move toward the nearest package.
+            my_delivery_value = 300 - 80 * distance_to_charger + 200 * my_robot.battery
         elif nearest_package_distance is not None and my_robot.battery >= nearest_package_distance:
-            my_delivery_value = -100 * nearest_package_distance
+            my_delivery_value = 100 - 60 * nearest_package_distance + 200 * my_robot.battery
         else:
             my_delivery_value = -100000
     
@@ -246,7 +253,7 @@ class AgentMinimax(Agent):
     def run_step(self, env: WarehouseEnv, agent_id, time_limit):
         self.best_op = self.best_tie_breaking_operator(env, agent_id)
         try:
-            return func_timeout(time_limit * 0.6, self.iterative_d, args=(env, agent_id))
+            return func_timeout(max(0.001, time_limit - TIME_SAFETY_BUFFER), self.iterative_d, args=(env, agent_id))
         except FunctionTimedOut:
             return self.best_op
 
@@ -269,7 +276,7 @@ class AgentAlphaBeta(Agent):
     def run_step(self, env: WarehouseEnv, agent_id, time_limit):
         self.best_op = self.best_tie_breaking_operator(env, agent_id)
         try:
-            return func_timeout(time_limit * 0.6, self.iterative_d, args=(env, agent_id))
+            return func_timeout(max(0.001, time_limit - TIME_SAFETY_BUFFER), self.iterative_d, args=(env, agent_id))
         except FunctionTimedOut:
             return self.best_op
 
