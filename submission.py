@@ -56,13 +56,13 @@ def smart_heuristic(env: WarehouseEnv, robot_id: int):
 
         # Best case: deliver the package and still have enough battery to reach a charger.
         if my_robot.battery >= my_target_distance + dist_to_nearest_c(my_target_final_position):
-            my_delivery_value = 1000 + 10 * (reward - my_target_distance)
+            my_delivery_value = 30 * reward - 10 * my_target_distance
         # If the full delivery is unsafe, recharge first when possible and useful.
         elif my_robot.credit > 0 and my_robot.battery >= distance_to_charger:
             my_delivery_value = -100 * distance_to_charger
         # If charging is impossible, still prefer delivering when the destination is reachable.
         elif my_robot.battery >= my_target_distance:
-            my_delivery_value = 1000 + 10 * (reward - my_target_distance)
+            my_delivery_value = 30 * reward - 10 * my_target_distance
         else:
             my_delivery_value = -100000
 
